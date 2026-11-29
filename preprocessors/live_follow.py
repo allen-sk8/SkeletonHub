@@ -18,6 +18,18 @@ State machine, evaluated at every sample frame in time order (only the past is u
                mode "absolute": lock the best candidate if score - (most similar known other) >= 0 (the earlier field_enroll rule);
                with floor_frac also score >= others + floor_frac x (self - others).
                grow_gate=True: only near samples whose own similarity is >= floor are added (more conservative).
+harvest=dict(...) (round 5, 2026-11-28): while FOLLOWing with confidence, the OTHER tracks on the same frame cannot be him
+               (two people on screen at once are two people), so their usable samples are added to the OTHERS bank (hard
+               negatives: often people dressed like him). Conservative gates, all label-free:
+                 hold_s     followed the same track for at least this long since the lock (not right after a lock / re-lock);
+                 level_frac median sU of the followed track's last GUARD_N usable samples >= others + level_frac x (self - others)
+                            and the followed track has a usable sample on this frame whose sU is also above that level;
+                 min_h      harvested box height >= min_h;  every_s  at most one sample per harvested track per every_s;
+                 skip tracks that were followed (locked) earlier in this run (one of the two was a wrong follow);
+                 cap_per / cap_total  samples per harvested track / in all.
+               Harvested people are scored like the enrollment "others" (max over people of the top-3 mean); the levels
+               (others_level, floor) stay fixed from the enrollment. Seed with harvested= (e.g. carried from earlier videos);
+               freeze=True uses the seeded harvest but collects nothing new. Follower.harvest_log lists what was added.
 Thresholds come from the enrollment alone (no labels): self = enrollment samples vs each other (>= 1 s apart),
 others = people seen together with the enrollment chain vs the bank; floor = midpoint; margin = MARGIN_FRAC x (self - others).
 
@@ -29,6 +41,7 @@ import numpy as np
 
 TOPK, RECENT_N, GUARD_N, MARGIN_FRAC, MIN_N = 3, 5, 10, 0.25, 2
 BANK_CAP = 3000
+HARVEST = dict(hold_s=2.0, level_frac=0.65, min_h=60.0, every_s=0.5, cap_per=60, cap_total=6000, tag="h")
 
 
 def _topk(sim: np.ndarray) -> np.ndarray:
@@ -39,7 +52,8 @@ def _topk(sim: np.ndarray) -> np.ndarray:
 class Follower:
     def __init__(self, user_bank: np.ndarray, others: dict, self_level: float, fps: float = 30.0, near_h: float = 150.0,
                  mode: str = "relative", grow: bool = True, guard: str = "others", min_n: int = MIN_N, grow_gate: bool = False,
-                 far_release_s: float | None = None, floor_frac: float | None = None):
+                 far_release_s: float | None = None, floor_frac: float | None = None, harvest: dict | None = None,
+                 harvested: dict | None = None, freeze: bool = False):
         self.bank = [np.asarray(user_bank, np.float32)]
         self.n_enroll = len(user_bank)
         self.others = {k: np.asarray(v, np.float32) for k, v in others.items()}
@@ -58,6 +72,50 @@ class Follower:
         self.recent: dict[int, list] = {}
         self.cur = None
         self.added = []
+        self.harvest = None if harvest is None else {**HARVEST, **harvest}
+        self.freeze = freeze
+        self.harv = {k: [np.asarray(v, np.float32)] for k, v in (harvested or {}).items()}   # key -> list of arrays
+        self.harv_cat = None
+        self.harvest_log = []          # (frame, followed tid, harvested tid, row index in that step's arrays)
+        self.lock_f, self.followed, self.last_h = None, set(), {}
+
+    def harvested(self) -> dict:
+        return {k: np.concatenate(v) for k, v in self.harv.items()}
+
+    def _harv_matrix(self):
+        if self.harv_cat is None:
+            arrs = [np.concatenate(v) for v in self.harv.values()]
+            X = np.concatenate(arrs) if arrs else None
+            g = np.repeat(np.arange(len(arrs)), [len(a) for a in arrs])
+            self.harv_cat = (X, g, len(arrs))
+        return self.harv_cat
+
+    def _do_harvest(self, f, tids, h, usable, E):
+        H = self.harvest
+        if self.freeze or H is None or self.lock_f is None or f - self.lock_f < H["hold_s"] * self.fps:
+            return
+        lvl = self.others_level + H["level_frac"] * (self.self_level - self.others_level)
+        rec = self.recent.get(self.cur, [])[-GUARD_N:]
+        if len(rec) < GUARD_N or np.median(rec) < lvl:
+            return
+        me = usable & (tids == self.cur)
+        if not me.any() or self.sU(E[me]).max() < lvl:
+            return
+        total = sum(len(a) for v in self.harv.values() for a in v)
+        for i in np.flatnonzero(usable & (tids != self.cur) & (h >= H["min_h"])):
+            t = int(tids[i])
+            if t in self.followed or total >= H["cap_total"]:
+                continue
+            key = (H["tag"], t)
+            if f - self.last_h.get(key, -10 ** 9) < H["every_s"] * self.fps:
+                continue
+            if sum(len(a) for a in self.harv.get(key, [])) >= H["cap_per"]:
+                continue
+            self.harv.setdefault(key, []).append(E[i:i + 1].astype(np.float32))
+            self.last_h[key] = f
+            total += 1
+            self.harv_cat = None
+            self.harvest_log.append((f, int(self.cur), t, int(i)))
 
     def user(self) -> np.ndarray:
         if len(self.bank) > 1:
@@ -68,9 +126,14 @@ class Follower:
         return _topk(E @ self.user().T)
 
     def sO(self, E: np.ndarray) -> np.ndarray:
-        if not self.others:
+        parts = [_topk(E @ o.T) for o in self.others.values()]
+        if self.harv:
+            X, g, k = self._harv_matrix()
+            S = E @ X.T
+            parts += [_topk(S[:, g == j]) for j in range(k)]
+        if not parts:
             return np.zeros(len(E), np.float32)
-        return np.maximum(np.max([_topk(E @ o.T) for o in self.others.values()], axis=0), 0)
+        return np.maximum(np.max(parts, axis=0), 0)
 
     def step(self, f: int, tids: np.ndarray, h: np.ndarray, usable: np.ndarray, E: np.ndarray) -> dict:
         """One sample frame. tids/h/usable/E: the boxes on this frame. Returns {state, tid, scores {tid: score}}."""
@@ -97,6 +160,10 @@ class Follower:
             else:
                 self.far_since = None
         if self.cur is not None:
+            if self.lock_f is None:
+                self.lock_f = f                       # followed since before the first step (end of enrollment)
+                self.followed.add(self.cur)
+            self._do_harvest(f, tids, h, usable, E)
             if self.grow:
                 m = usable & (tids == self.cur)
                 if self.grow_gate:                    # only near samples that themselves look like him
@@ -122,7 +189,8 @@ class Follower:
                 e = E[(tids == t) & usable]
                 ok = best - float(np.median(self.sO(e))) >= 0 and (not self.both or best >= self.floor)
             if ok:
-                self.cur = t
+                self.cur, self.lock_f = t, f
+                self.followed.add(t)
                 return dict(state="lock", tid=t, score=best)
         return dict(state="search", tid=None, best=cands[0] if cands else None)
 
