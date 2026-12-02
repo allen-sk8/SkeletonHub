@@ -35,9 +35,7 @@ LIFT_ON = 0.05        # m, foot counted as off the ice above this
 HALF_WIN = 1.2        # s, window around the fastest-rotation frame
 
 
-def measure_jump(g, bj, kp, c, fps, video, hom=None, search_from=None):
-    """search_from (video frame, optional): the apex is only searched after this frame (used when a combination's
-    part locked onto the previous part); None = the original search."""
+def measure_jump(g, bj, kp, c, fps, video, hom=None):
     f = float(g["K"][0, 0])
     n_all = len(g["present"])
     w = int(HALF_WIN * fps)
@@ -90,11 +88,6 @@ def measure_jump(g, bj, kp, c, fps, video, hom=None, search_from=None):
     line = coef[0] * t + coef[1]
     lift = (line - y) * mpp
     near = slice(max(0, r - int(0.5 * fps)), min(n, r + int(0.5 * fps)))
-    if search_from is not None:
-        near = slice(max(near.start, int(np.floor(search_from)) + 1 - f0), near.stop)
-        if near.stop <= near.start:
-            out["why"] = "no frames after the previous part in the window"
-            return out
     pk = near.start + int(np.argmax(lift[near]))
     if lift[pk] < LIFT_ON:
         out["why"] = "no lift above 5 cm near the rotation"
@@ -132,36 +125,18 @@ def _rec(m, fps):
     return d
 
 
-def image_flights(g, bj, kp, fps, video, hom, w0, w1, step=6):
-    """Every separate flight the image method finds in frames [w0, w1), left to right: the apex search is moved along
-    the window and, after each flight found, restarted after its landing. A flight counts only when its apex height
-    and the height from its flight time (g T^2 / 8) agree within 15 cm (stage 6's agreement check); others (often a
-    slow lift of the foot, e.g. 8 cm over 0.58 s) are skipped. Returns the measure_jump results of the flights."""
-    out, after, c = [], w0 - 1, w0 + step
-    while c < w1:
-        m = measure_jump(g, bj, kp, c, fps, video, hom=hom, search_from=after)
-        if m["ok"] and m["t_takeoff"] > after and m["t_landing"] < w1:
-            if abs(m["h_img"] - m["h_from_T"]) < 0.15:
-                out.append(m)
-            after = float(m["t_landing"])
-            c = max(c, int(after)) + step
-        else:
-            c += step
-    return out
-
-
 def measure_parts(g, bj, kp, ann, fps, video, hom=None, keys=None):
     """All jump parts of the annotation, in order: rotation flight (find_flights) and image measurement.
     Returns fl_rot, fl_img (flights for fix_vertical, rotation and image variants), jumps (the jumps.json records)
     and raw (the measure_jump result of each part that has an image measurement). keys: only these element keys.
 
     Combinations whose parts would overlap (2026-12-03 fix): if find_flights found the parts' rotation flights
-    running into each other, or a part's flight in the image variant (image, else rotation) starts before the
-    previous part's landing, the element is measured again from the image alone: image_flights lists every separate
-    flight in the element's window; when their number equals the number of parts they are the parts, in order
-    (rotation "how" = "image_flight": the rotation variant uses the image flight time, height g T^2 / 8), otherwise
-    every part of the element is not measured (record found = false, why). Such records carry "repair". Elements
-    without a conflict are measured exactly as before."""
+    running into each other (or no time left for a part), or a part's flight in the image variant (image, else
+    rotation) starts before the previous part's landing, no part of that element is used: every part gets a record
+    with found = false and why, and no flight in either variant. (Checked on the preview videos: in such combinations
+    the first part found is often the second jump; re-finding the flights from the image alone was tried and was
+    right in 1 of 3 checked combinations, so it is not used.) Elements without a conflict are measured as before.
+    """
     from finefs_jump_height import G
     parts = []
     a_ = ann if keys is None else {k: v for k, v in ann.items() if k in keys}
@@ -207,26 +182,9 @@ def measure_parts(g, bj, kp, ann, fps, video, hom=None, keys=None):
                 last = t1
                 recs.append((rec, p["flight"], fr, m))
         if conflict:
-            w0, w1 = ps[0]["window"]
-            found = image_flights(g, bj, kp, fps, video, hom, w0, w1)
-            if len(found) == len(ps):
-                note = (f"{conflict}; the element was measured again from the image: {len(found)} separate flights "
-                        f"found in frames {w0}-{w1}, as many as parts")
-                recs = []
-                for p, m in zip(ps, found):
-                    a, b = int(round(m["t_takeoff"])), int(round(m["t_landing"])) + 1
-                    T = float(m["T_img"])
-                    rec = {"part": None, **base(p),
-                           "rotation": {"flight_frames": [a, b], "flight_s": round(T, 3), "how": "image_flight",
-                                        "height_m": round(G * T ** 2 / 8, 3)},
-                           "image": _rec(m, fps), "image_variant_uses": "image", "repair": note}
-                    recs.append((rec, (a, b, p["revolutions"], "image_flight", p["element"]),
-                                 (a, b, p["revolutions"], "image", p["element"], float(m["h_img"])), m))
-            else:
-                why = (f"{conflict}; measured again from the image: {len(found)} separate flights found in frames "
-                       f"{w0}-{w1}, expected {len(ps)}, so no part is used")
-                jumps += [{"part": None, **base(p), "found": False, "why": why} for p in ps]
-                continue
+            jumps += [{"part": None, **base(p), "found": False,
+                       "why": f"combination parts collide ({conflict}); no part is used"} for p in ps]
+            continue
         for rec, fr_rot, fr_img, m in recs:
             rec["part"] = len(fl_rot)
             fl_rot.append(fr_rot)

@@ -145,10 +145,9 @@ Per video <id>/world.npz:
   why not, take-off / landing frame (sub-frame), flight time, apex height, height from flight time, whether they agree
   within 15 cm); which flight the image variant used.
   Jump elements are picked by their ISU code (a digit 1-4 then a jump type), not by the annotation's coarse_class.
-  Combinations whose parts' flights would overlap are measured again from the image alone (every separate flight in
-  the element's window whose height and flight time agree; used only when there are exactly as many as parts): those
-  parts have "repair" and rotation "how" = "image_flight" (the rotation variant then uses the image flight time).
-  When the count differs, every part of the element has "found": false and "why" and no flight in either variant.
+  Combinations whose parts' flights would overlap (the same take-off counted twice, or a part running into the
+  previous one) are not used: every part of the element has "found": false and "why", and no flight in either
+  variant (those frames are only re-grounded, no jump height).
   (2026-12-03 fix; videos redone by it have meta_json "rerun", their earlier files are in _before_2026-12-03_fix/.)
 Coordinates: GVHMR world of each segment (Y up, metres; the ice is y = 0 after correction). Segments are still separate
 world frames. NaN where 3_gvhmr has no 3D. Jumps without FineFS annotation are not handled.

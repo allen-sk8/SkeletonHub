@@ -11,9 +11,8 @@ What a row holds
     coarse_class is empty for 658 elements and wrong for 20; category_source says where the category came from.
   - jumps: take-off and landing frames from 6_world/<id>/jumps.json, the flight the image variant of 6_world uses
     (image method; rotation method when the image method failed). Since the 2026-12-03 stage-6 fix every jump
-    element (by name) is measured there. Combinations whose parts collided were re-measured from the image (flag
-    combo_remeasured_from_image) or, when the number of flights found did not match, have no flight at all
-    (combo_not_measured, first_part_not_measured, no_takeoff; the range is then the annotated one).
+    element (by name) is measured there. Combinations whose parts collided have no flight at all (flags
+    combo_not_measured, first_part_not_measured, no_takeoff; the range is then the annotated one).
     Until that fix the jumps stage 6 skipped were measured here (actions/legacy/extra_jump_measurements_2026-12-03.json).
   - the default range: jumps with a take-off = [first take-off, last landing + 1); otherwise the annotated range.
     anchor_frame = first take-off (jumps), else the middle of the annotated range. The reader cuts windows from these.
@@ -224,10 +223,8 @@ def do_video(args):
             r["n_parts_measured"] = sum(part_summary(p) is not None for p in allp)
             if allp and not first_ok:
                 flags.append("first_part_not_measured")
-            if any("repair" in p for p in allp):
-                flags.append("combo_remeasured_from_image")      # parts collided; flights re-found in the image
-            if any(p.get("found") is False and "separate flights found" in (p.get("why") or "") for p in allp):
-                flags.append("combo_not_measured")               # parts collided; image flight count != parts
+            if any(p.get("found") is False and "collide" in (p.get("why") or "") for p in allp):
+                flags.append("combo_not_measured")               # parts collided in stage 6; none used
             if parts:
                 ps = [part_summary(p) for p in parts]
                 t0, l0, s0_ = ps[0]

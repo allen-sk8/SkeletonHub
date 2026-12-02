@@ -100,8 +100,8 @@ def find_flights(g, ann, fps, parts=None):
     one flight per part, left to right, peak by peak of the rotation rate. When a part's flight runs back into the
     previous part (the rotations of the jumps merge; seen in 2026-12 checks: the first jump is then often missed and
     the second one measured as the first) or there is no time left for a part, the parts of that element are not
-    trusted: none of its flights is returned and its parts are marked conflict = True, for
-    finefs_jump_image.measure_parts to look for the flights in the image. Elements without such a conflict are found
+    trusted: none of its flights is returned and its parts are marked conflict = True
+    (finefs_jump_image.measure_parts then marks them not measured). Elements without such a conflict are found
     exactly as before the 2026-12-03 fix.
     parts (optional list) receives one dict per expected part, in order: key, element, k (part number in the
     element), revolutions, flight (the tuple above, or None), window (first, last + 1 frame searched), conflict, why."""
