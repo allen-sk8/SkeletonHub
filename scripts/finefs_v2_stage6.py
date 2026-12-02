@@ -32,8 +32,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from finefs_ground_track import ELEV_DEG, MAX_SPEED, background_homographies, ground_velocity  # noqa: E402
-from finefs_jump_height import G, find_flights, fix_vertical  # noqa: E402
-from finefs_jump_image import LIFT_ON, measure_jump  # noqa: E402
+from finefs_jump_height import fix_vertical  # noqa: E402
+from finefs_jump_image import LIFT_ON, measure_parts  # noqa: E402
 
 ROOT_DS = Path("/home/allen/datasets/FineFS")
 REPO = Path(__file__).resolve().parents[1]
@@ -46,7 +46,10 @@ def git_rev():
         return "unknown"
 
 
-def process(vid, R: Path):
+def process(vid, R: Path, note=None, out_dir=None, hom_from=None):
+    """out_dir: write there instead of <R>/6_world (for checks). hom_from: a world.npz whose background homographies
+    are reused instead of recomputed from the video. Use it when redoing a video: the homographies are not
+    reproducible (recomputing them on 2026-12-03 moved the skating path of unchanged videos by up to 2.3 m)."""
     g = np.load(R / "3_gvhmr" / vid / "gvhmr_fast.npz")
     bj = json.loads((R / "1_tracking" / vid / "boxes.json").read_text()); bj["id"] = vid
     kp = np.load(R / "2_pose2d" / vid / "vitpose_h.npz")["kp2d"]
@@ -57,32 +60,16 @@ def process(vid, R: Path):
     video = R / "video" / f"{vid}.mp4"
     t0 = time.time()
     boxes = [bj["tight_clean"][t] if bj["present"][t] else None for t in range(len(bj["present"]))]
-    H, inl = background_homographies(video, boxes, 0, n)
+    if hom_from:
+        w_ = np.load(hom_from)
+        H, inl = w_["homography"].astype(np.float64), w_["homography_inliers"].astype(np.float64)
+    else:
+        H, inl = background_homographies(video, boxes, 0, n)
     hom = (H, inl)
     t_hom = time.time() - t0
 
-    # jumps: rotation method, then image method on the same jump parts
-    fl_rot = find_flights(g, ann, fps)
-    fl_img, jumps = [], []
-    for k, (a, b, revs, how, el) in enumerate(fl_rot):
-        e = next((e for e in ann.values() if e["element"] == el), {})
-        m = measure_jump(g, bj, kp, (a + b) // 2, fps, video, hom=hom)
-        rec = {"part": k, "element": el, "revolutions": revs, "goe": e.get("goe"), "annotated_time": e.get("time"),
-               "rotation": {"flight_frames": [int(a), int(b)], "flight_s": round((b - a) / fps, 3),
-                            "how": how, "height_m": round(G * ((b - a) / fps) ** 2 / 8, 3)},
-               "image": {"ok": bool(m["ok"]), "why": m.get("why")}}
-        if "T_img" in m:
-            rec["image"].update(takeoff_frame=round(float(m["t_takeoff"]), 2), landing_frame=round(float(m["t_landing"]), 2),
-                                flight_s=round(float(m["T_img"]), 3), apex_height_m=round(float(m["h_img"]), 3),
-                                height_from_flight_m=round(float(m["h_from_T"]), 3),
-                                height_and_flight_agree=bool(abs(m["h_img"] - m["h_from_T"]) < 0.15))
-        if m["ok"]:
-            fl_img.append((int(round(m["t_takeoff"])), int(round(m["t_landing"])) + 1, revs, "image", el, float(m["h_img"])))
-            rec["image_variant_uses"] = "image"
-        else:
-            fl_img.append((a, b, revs, how, el))
-            rec["image_variant_uses"] = "rotation (image measurement failed)"
-        jumps.append(rec)
+    # jumps: rotation method, then image method on the same jump parts (combination parts kept apart)
+    fl_rot, fl_img, jumps, _ = measure_parts(g, bj, kp, ann, fps, video, hom=hom)
 
     dy_rot = fix_vertical(g, fl_rot, fps)
     dy_img = fix_vertical(g, fl_img, fps)
@@ -116,13 +103,16 @@ def process(vid, R: Path):
     meta = {"stage": "6_world", "code": f"SkeletonHub {git_rev()} scripts/finefs_v2_stage6.py",
             "spec": "SkeletonHub/docs/FINEFS_V2_STAGE6_SPEC.md", "camera_elevation_deg": ELEV_DEG,
             "max_speed_mps": MAX_SPEED, "lift_on_m": LIFT_ON, "fps": fps, "n_frames": n,
-            "n_jump_parts": len(jumps), "n_image_ok": sum(j["image"]["ok"] for j in jumps),
-            "n_rotation_measured": sum(j["rotation"]["how"] == "rotation" for j in jumps),
+            "n_jump_parts": sum("rotation" in j for j in jumps), "n_parts_not_found": sum("rotation" not in j for j in jumps),
+            "n_image_ok": sum(j["image"]["ok"] for j in jumps if "image" in j),
+            "n_rotation_measured": sum(j["rotation"]["how"] == "rotation" for j in jumps if "rotation" in j),
             "homography_failed_frames": int((~np.isfinite(H[:, 0, 0])).sum()),
             "seconds": {"homography": round(t_hom, 1), "total": round(time.time() - t0, 1)},
+            **({"rerun": note} if note else {}),
+            **({"homography_reused_from": str(hom_from)} if hom_from else {}),
             "use": "corrected joints = 3_gvhmr joints24_world + offset_<variant>[:, None, :]; corrected SMPL transl = "
                    "smpl_world_transl + offset_<variant>. Segments keep separate world frames."}
-    d = R / "6_world" / vid
+    d = (Path(out_dir) if out_dir else R / "6_world") / vid
     d.mkdir(parents=True, exist_ok=True)
     with open(d / "jumps.json.part", "w") as fh:
         json.dump({"id": vid, "jumps": jumps}, fh, indent=1)
@@ -154,6 +144,12 @@ Per video <id>/world.npz:
   revolutions, GOE, annotated time; rotation method (flight frames, measured or typical, height); image method (ok or
   why not, take-off / landing frame (sub-frame), flight time, apex height, height from flight time, whether they agree
   within 15 cm); which flight the image variant used.
+  Jump elements are picked by their ISU code (a digit 1-4 then a jump type), not by the annotation's coarse_class.
+  Combinations whose parts' flights would overlap are measured again from the image alone (every separate flight in
+  the element's window whose height and flight time agree; used only when there are exactly as many as parts): those
+  parts have "repair" and rotation "how" = "image_flight" (the rotation variant then uses the image flight time).
+  When the count differs, every part of the element has "found": false and "why" and no flight in either variant.
+  (2026-12-03 fix; videos redone by it have meta_json "rerun", their earlier files are in _before_2026-12-03_fix/.)
 Coordinates: GVHMR world of each segment (Y up, metres; the ice is y = 0 after correction). Segments are still separate
 world frames. NaN where 3_gvhmr has no 3D. Jumps without FineFS annotation are not handled.
 """
@@ -173,6 +169,12 @@ def todo_ids(R: Path, ids):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ids", default=None)
+    ap.add_argument("--ids-file", default=None, help="one video id per line (rerun of given videos)")
+    ap.add_argument("--workers", type=int, default=1, help="with --ids / --ids-file: parallel processes")
+    ap.add_argument("--backup", default=None, help="with --ids / --ids-file: copy each video's existing world.npz and "
+                    "jumps.json to <backup>/<id>/ before rewriting it (skipped when the copy is already there) and "
+                    "reuse the background homographies of that copy (they are not reproducible)")
+    ap.add_argument("--note", default=None, help="text stored as meta_json 'rerun' (why the video was redone)")
     ap.add_argument("--root", default=str(ROOT_DS))
     ap.add_argument("--watch", action="store_true")
     ap.add_argument("--work", default="outputs/finefs_v2_full", help="GPU batch work folder (all_ids.txt, ALL_DONE, STOP)")
@@ -225,6 +227,26 @@ def main():
                 (lock / took).rmdir()
             except OSError:
                 pass
+
+
+def _one(job):
+    """One video of an --ids run: back up the old files if asked, then process. Returns a log line."""
+    import shutil
+    v, R, backup, note = job
+    R = Path(R)
+    try:
+        if backup:
+            b = Path(backup) / v
+            if not (b / "world.npz").exists():
+                b.mkdir(parents=True, exist_ok=True)
+                for f in ("jumps.json", "world.npz"):           # world.npz last: its presence = backup complete
+                    shutil.copyfile(R / "6_world" / v / f, b / (f + ".part"))
+                    os.replace(b / (f + ".part"), b / f)
+        m = process(v, R, note=note, hom_from=(Path(backup) / v / "world.npz") if backup else None)
+        return (f"{v}: {m['n_jump_parts']} jump parts ({m['n_parts_not_found']} not found), image ok {m['n_image_ok']}, "
+                f"rotation measured {m['n_rotation_measured']}, {m['seconds']['total']} s")
+    except Exception as e:  # noqa: BLE001
+        return f"{v}: FAILED {type(e).__name__}: {e}\n{traceback.format_exc()}"
 
 
 def make_preview(vid, R: Path, out: Path):

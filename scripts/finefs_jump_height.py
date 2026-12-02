@@ -37,6 +37,18 @@ def t2s(x):
     return int(m) * 60 + int(s)
 
 
+def category_of(name: str) -> str:
+    """Category from the ISU element code (the annotation's coarse_class is empty for 658 elements and wrong for 20):
+    "Sp" = spin, "Sq" = step / choreo sequence, a digit 1-4 followed by a jump type = jump."""
+    if re.search(r"sp", name, re.I):
+        return "spin"
+    if re.search(r"Sq", name):
+        return "sequence"
+    if re.match(r"^[1-4](A|T|S|Lo|Lz|F|Eu)", name):
+        return "jump"
+    return "unknown"
+
+
 def parts_revs(element: str):
     """'3Lz+3T' -> [3, 3]; '3A' -> [3.5]; parts without a number (COMBO, Eu = 1) handled."""
     out = []
@@ -56,13 +68,14 @@ def yaw_rate(global_orient, fps):
     return yaw, uniform_filter1d(np.abs(np.gradient(yaw)) * fps, 3)
 
 
-def flight_around(rs, yaw, pk, revs, fps):
+def flight_around(rs, yaw, pk, revs, fps, left=0):
+    """Flight around the rotation-rate peak pk; the run never grows left of frame `left`."""
     th = 0.5 * rs[pk]
     i = j = pk
     while True:
-        while i > 0 and rs[i - 1] > th:
+        while i > left and rs[i - 1] > th:
             i -= 1
-        if i > 2 and rs[i - 3:i].max() > th:
+        if i > left + 2 and rs[i - 3:i].max() > th:
             i -= 3; continue
         break
     while True:
@@ -80,35 +93,63 @@ def flight_around(rs, yaw, pk, revs, fps):
     return int(round(c - n / 2)), int(round(c - n / 2)) + n, "typical"
 
 
-def find_flights(g, ann, fps):
-    """List of (start, end_exclusive, revs, how, element) in video frames, only inside one GVHMR segment each."""
+def find_flights(g, ann, fps, parts=None):
+    """List of (start, end_exclusive, revs, how, element) in video frames, only inside one GVHMR segment each.
+
+    Jump elements are chosen by their ISU code (category_of), not by the annotation's coarse_class. A combination gets
+    one flight per part, left to right, peak by peak of the rotation rate. When a part's flight runs back into the
+    previous part (the rotations of the jumps merge; seen in 2026-12 checks: the first jump is then often missed and
+    the second one measured as the first) or there is no time left for a part, the parts of that element are not
+    trusted: none of its flights is returned and its parts are marked conflict = True, for
+    finefs_jump_image.measure_parts to look for the flights in the image. Elements without such a conflict are found
+    exactly as before the 2026-12-03 fix.
+    parts (optional list) receives one dict per expected part, in order: key, element, k (part number in the
+    element), revolutions, flight (the tuple above, or None), window (first, last + 1 frame searched), conflict, why."""
     seg = g["segment_id"]
-    yaw_all, rs_all = None, None
     flights = []
-    for e in ann.values():
-        if e.get("coarse_class") != "jump":
+
+    def note(**kw):
+        if parts is not None:
+            parts.append({"why": None, "flight": None, "window": None, "conflict": False, **kw})
+
+    for key, e in ann.items():
+        if category_of(str(e.get("element", "")).strip()) != "jump":
             continue
         revs = parts_revs(e["element"])
         if not revs:
             continue
-        s, t = [t2s(x) for x in e["time"].split(",")]
+        try:
+            s, t = [t2s(x) for x in e["time"].split(",")]
+        except Exception:                                 # noqa: BLE001  time not readable
+            for k, r in enumerate(revs):
+                note(key=key, element=e["element"], k=k, revolutions=r, why="annotated time not readable")
+            continue
         f0, f1 = max(0, int((s - 0.5) * fps)), min(len(seg), int((t + 1.5) * fps))
         sg = seg[f0:f1]
-        if (sg < 0).mean() > 0.2:
+        if len(sg) == 0 or (sg < 0).mean() > 0.2:
             continue
         main = np.bincount(sg[sg >= 0]).argmax()
         idx = np.where(sg == main)[0]
         f0, f1 = f0 + idx[0], f0 + idx[-1] + 1
         yaw, rs = yaw_rate(g["smpl_world_global_orient"][f0:f1], fps)
-        lo = 0
+        lo, prev_b, mine, why = 0, None, [], None
         for r in revs:                                    # one peak per part, left to right
             if lo >= len(rs) - 3:
+                why = "no time left in the annotated window for a later part"
                 break
             pk = lo + int(rs[lo:].argmax()) if r == revs[-1] else lo + int(rs[lo:lo + int(2.5 * fps)].argmax())
             a, b, how = flight_around(rs, yaw, pk, r, fps)
             a, b = max(a, 0), min(b, len(rs))
-            flights.append((f0 + a, f0 + b, r, how, e["element"]))
-            lo = b + int(0.15 * fps)
+            if prev_b is not None and a < prev_b:
+                why = "the rotation flight of a part ran back into the previous part"
+                break
+            mine.append((f0 + a, f0 + b, r, how, e["element"]))
+            lo, prev_b = b + int(0.15 * fps), b
+        for k, r in enumerate(revs):
+            note(key=key, element=e["element"], k=k, revolutions=r, window=(int(f0), int(f1)),
+                 flight=None if why else mine[k], conflict=bool(why), why=why)
+        if not why:
+            flights += mine
     return flights
 
 
@@ -152,8 +193,13 @@ def main():
     g = np.load(D / "3_gvhmr" / a.id / "gvhmr_fast.npz")
     fps = float(g["fps"])
     ann = json.loads((D / "annotation" / f"{a.id}.json").read_text())["executed_element"]
-    fl = find_flights(g, ann, fps)
-    for f0, f1, r, how, el in fl:
+    parts = []
+    find_flights(g, ann, fps, parts=parts)
+    for p in parts:
+        if p["flight"] is None:
+            print(f"{p['element']:12s} part {p['revolutions']:>3} turns  not used: {p['why']}")
+            continue
+        f0, f1, r, how, el = p["flight"]
         T = (f1 - f0) / fps
         print(f"{el:12s} part {r:>3} turns  frames {f0}-{f1}  flight {T:.2f} s  height {G * T * T / 8 * 100:.0f} cm  ({how})")
 

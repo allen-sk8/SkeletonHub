@@ -35,7 +35,9 @@ LIFT_ON = 0.05        # m, foot counted as off the ice above this
 HALF_WIN = 1.2        # s, window around the fastest-rotation frame
 
 
-def measure_jump(g, bj, kp, c, fps, video, hom=None):
+def measure_jump(g, bj, kp, c, fps, video, hom=None, search_from=None):
+    """search_from (video frame, optional): the apex is only searched after this frame (used when a combination's
+    part locked onto the previous part); None = the original search."""
     f = float(g["K"][0, 0])
     n_all = len(g["present"])
     w = int(HALF_WIN * fps)
@@ -88,6 +90,11 @@ def measure_jump(g, bj, kp, c, fps, video, hom=None):
     line = coef[0] * t + coef[1]
     lift = (line - y) * mpp
     near = slice(max(0, r - int(0.5 * fps)), min(n, r + int(0.5 * fps)))
+    if search_from is not None:
+        near = slice(max(near.start, int(np.floor(search_from)) + 1 - f0), near.stop)
+        if near.stop <= near.start:
+            out["why"] = "no frames after the previous part in the window"
+            return out
     pk = near.start + int(np.argmax(lift[near]))
     if lift[pk] < LIFT_ON:
         out["why"] = "no lift above 5 cm near the rotation"
@@ -112,6 +119,121 @@ def measure_jump(g, bj, kp, c, fps, video, hom=None):
         return out
     out["ok"] = True
     return out
+
+
+def _rec(m, fps):
+    """The image part of a jumps.json record."""
+    d = {"ok": bool(m["ok"]), "why": m.get("why")}
+    if "T_img" in m:
+        d.update(takeoff_frame=round(float(m["t_takeoff"]), 2), landing_frame=round(float(m["t_landing"]), 2),
+                 flight_s=round(float(m["T_img"]), 3), apex_height_m=round(float(m["h_img"]), 3),
+                 height_from_flight_m=round(float(m["h_from_T"]), 3),
+                 height_and_flight_agree=bool(abs(m["h_img"] - m["h_from_T"]) < 0.15))
+    return d
+
+
+def image_flights(g, bj, kp, fps, video, hom, w0, w1, step=6):
+    """Every separate flight the image method finds in frames [w0, w1), left to right: the apex search is moved along
+    the window and, after each flight found, restarted after its landing. A flight counts only when its apex height
+    and the height from its flight time (g T^2 / 8) agree within 15 cm (stage 6's agreement check); others (often a
+    slow lift of the foot, e.g. 8 cm over 0.58 s) are skipped. Returns the measure_jump results of the flights."""
+    out, after, c = [], w0 - 1, w0 + step
+    while c < w1:
+        m = measure_jump(g, bj, kp, c, fps, video, hom=hom, search_from=after)
+        if m["ok"] and m["t_takeoff"] > after and m["t_landing"] < w1:
+            if abs(m["h_img"] - m["h_from_T"]) < 0.15:
+                out.append(m)
+            after = float(m["t_landing"])
+            c = max(c, int(after)) + step
+        else:
+            c += step
+    return out
+
+
+def measure_parts(g, bj, kp, ann, fps, video, hom=None, keys=None):
+    """All jump parts of the annotation, in order: rotation flight (find_flights) and image measurement.
+    Returns fl_rot, fl_img (flights for fix_vertical, rotation and image variants), jumps (the jumps.json records)
+    and raw (the measure_jump result of each part that has an image measurement). keys: only these element keys.
+
+    Combinations whose parts would overlap (2026-12-03 fix): if find_flights found the parts' rotation flights
+    running into each other, or a part's flight in the image variant (image, else rotation) starts before the
+    previous part's landing, the element is measured again from the image alone: image_flights lists every separate
+    flight in the element's window; when their number equals the number of parts they are the parts, in order
+    (rotation "how" = "image_flight": the rotation variant uses the image flight time, height g T^2 / 8), otherwise
+    every part of the element is not measured (record found = false, why). Such records carry "repair". Elements
+    without a conflict are measured exactly as before."""
+    from finefs_jump_height import G
+    parts = []
+    a_ = ann if keys is None else {k: v for k, v in ann.items() if k in keys}
+    find_flights(g, a_, fps, parts=parts)
+    fl_rot, fl_img, jumps, raw = [], [], [], []
+    groups = []
+    for p in parts:
+        if groups and groups[-1][0] == p["key"]:
+            groups[-1][1].append(p)
+        else:
+            groups.append((p["key"], [p]))
+
+    def base(p):
+        e = ann[p["key"]]
+        return {"element": p["element"], "revolutions": p["revolutions"], "goe": e.get("goe"), "annotated_time": e.get("time")}
+
+    for key, ps in groups:
+        if ps[0]["window"] is None:                      # time not readable
+            jumps += [{"part": None, **base(p), "found": False, "why": p["why"]} for p in ps]
+            continue
+        conflict = ps[0]["why"] if ps[0]["conflict"] else None
+        recs = []
+        if not conflict:                                  # the original measurement
+            last = None
+            for p in ps:
+                a, b, revs, how, el = p["flight"]
+                m = measure_jump(g, bj, kp, (a + b) // 2, fps, video, hom=hom)
+                rec = {"part": None, **base(p),
+                       "rotation": {"flight_frames": [int(a), int(b)], "flight_s": round((b - a) / fps, 3),
+                                    "how": how, "height_m": round(G * ((b - a) / fps) ** 2 / 8, 3)},
+                       "image": _rec(m, fps)}
+                if m["ok"]:
+                    fr = (int(round(m["t_takeoff"])), int(round(m["t_landing"])) + 1, revs, "image", el, float(m["h_img"]))
+                    rec["image_variant_uses"] = "image"
+                    t0, t1 = float(m["t_takeoff"]), float(m["t_landing"])
+                else:
+                    fr = (a, b, revs, how, el)
+                    rec["image_variant_uses"] = "rotation (image measurement failed)"
+                    t0, t1 = float(a), float(b - 1)
+                if last is not None and t0 < last:
+                    conflict = "the flight of a part (image variant) started before the previous part's landing"
+                    break
+                last = t1
+                recs.append((rec, p["flight"], fr, m))
+        if conflict:
+            w0, w1 = ps[0]["window"]
+            found = image_flights(g, bj, kp, fps, video, hom, w0, w1)
+            if len(found) == len(ps):
+                note = (f"{conflict}; the element was measured again from the image: {len(found)} separate flights "
+                        f"found in frames {w0}-{w1}, as many as parts")
+                recs = []
+                for p, m in zip(ps, found):
+                    a, b = int(round(m["t_takeoff"])), int(round(m["t_landing"])) + 1
+                    T = float(m["T_img"])
+                    rec = {"part": None, **base(p),
+                           "rotation": {"flight_frames": [a, b], "flight_s": round(T, 3), "how": "image_flight",
+                                        "height_m": round(G * T ** 2 / 8, 3)},
+                           "image": _rec(m, fps), "image_variant_uses": "image", "repair": note}
+                    recs.append((rec, (a, b, p["revolutions"], "image_flight", p["element"]),
+                                 (a, b, p["revolutions"], "image", p["element"], float(m["h_img"])), m))
+            else:
+                why = (f"{conflict}; measured again from the image: {len(found)} separate flights found in frames "
+                       f"{w0}-{w1}, expected {len(ps)}, so no part is used")
+                jumps += [{"part": None, **base(p), "found": False, "why": why} for p in ps]
+                continue
+        for rec, fr_rot, fr_img, m in recs:
+            rec["part"] = len(fl_rot)
+            fl_rot.append(fr_rot)
+            fl_img.append(fr_img)
+            jumps.append(rec)
+            raw.append(m)
+    return fl_rot, fl_img, jumps, raw
 
 
 METHOD = "line"        # "line" (default): straight line fitted 0.25-0.9 s before and after the apex;

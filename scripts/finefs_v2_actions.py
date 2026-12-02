@@ -1,7 +1,6 @@
 """FineFS v2 action lists (jumps, spins, both): one row per annotated element, no data copied (CPU only).
 
-Writes <root>/actions/{jumps,spins,mix,all_elements}.csv, extra_jump_measurements.json and summary.json
-(described in <root>/README.md).
+Writes <root>/actions/{jumps,spins,mix,all_elements}.csv and summary.json (described in <root>/README.md).
 Read a row's skeleton with hmr_zoo/finefs_actions.py (load_list, load_action).
 
 What a row holds
@@ -10,11 +9,12 @@ What a row holds
     ann_end_frame = (end_s + 1) * fps (end exclusive: the annotation's last second is counted in full).
   - category from the element name (ISU codes: a leading digit = jump, "Sp" = spin, "Sq" = sequence). The annotation's
     coarse_class is empty for 658 elements and wrong for 20; category_source says where the category came from.
-  - jumps: take-off and landing frames from 6_world/<id>/jumps.json (image method; rotation method when the image
-    method failed). Stage 6 only measured elements whose coarse_class was "jump"; the jumps it skipped (empty or
-    wrong class) are measured here with the same code (scripts/finefs_jump_height.find_flights and
-    scripts/finefs_jump_image.measure_jump, homographies read from 6_world world.npz) and saved in
-    extra_jump_measurements.json. Those jumps have no jump correction in 6_world offsets (flag no_s6_jump_fix).
+  - jumps: take-off and landing frames from 6_world/<id>/jumps.json, the flight the image variant of 6_world uses
+    (image method; rotation method when the image method failed). Since the 2026-12-03 stage-6 fix every jump
+    element (by name) is measured there. Combinations whose parts collided were re-measured from the image (flag
+    combo_remeasured_from_image) or, when the number of flights found did not match, have no flight at all
+    (combo_not_measured, first_part_not_measured, no_takeoff; the range is then the annotated one).
+    Until that fix the jumps stage 6 skipped were measured here (actions/legacy/extra_jump_measurements_2026-12-03.json).
   - the default range: jumps with a take-off = [first take-off, last landing + 1); otherwise the annotated range.
     anchor_frame = first take-off (jumps), else the middle of the annotated range. The reader cuts windows from these.
   - 3D coverage of the annotated range and of the default range: GVHMR segment ids, frames without 3D, close-up frames,
@@ -74,14 +74,7 @@ def git_rev():
         return "unknown"
 
 
-def category_of(name: str) -> str:
-    if re.search(r"sp", name, re.I):
-        return "spin"
-    if re.search(r"Sq", name):
-        return "sequence"
-    if re.match(r"^[1-4](A|T|S|Lo|Lz|F|Eu)", name):
-        return "jump"
-    return "unknown"
+from finefs_jump_height import category_of  # noqa: E402  (the same rule stage 6 uses to pick jumps)
 
 
 def parse_time(t: str):
@@ -135,37 +128,11 @@ def old_5s_index():
     return idx, dup
 
 
-def measure_extra(vid, ann_extra, R: Path):
-    """Stage-6 jump measurement for jumps stage 6 skipped (class empty or wrong). Same code, homographies from world.npz."""
-    from finefs_jump_height import G, find_flights
-    from finefs_jump_image import measure_jump
-    g = np.load(R / "3_gvhmr" / vid / "gvhmr_fast.npz")
-    g = {k: g[k] for k in ("present", "segment_id", "smpl_world_global_orient", "joints24_world", "joints24_cam", "K", "fps")}
-    bj = json.loads((R / "1_tracking" / vid / "boxes.json").read_text()); bj["id"] = vid
-    kp = np.load(R / "2_pose2d" / vid / "vitpose_h.npz")["kp2d"]
-    w = np.load(R / "6_world" / vid / "world.npz")
-    hom = (w["homography"].astype(np.float64), w["homography_inliers"].astype(np.float64))
-    fps = float(g["fps"])
-    out = []
-    for key, e in ann_extra.items():
-        e2 = dict(e, coarse_class="jump")
-        for k, (a, b, revs, how, el) in enumerate(find_flights(g, {key: e2}, fps)):
-            m = measure_jump(g, bj, kp, (a + b) // 2, fps, R / "video" / f"{vid}.mp4", hom=hom)
-            rec = {"element_key": key, "part": k, "element": el, "revolutions": revs, "annotated_time": e.get("time"),
-                   "rotation": {"flight_frames": [int(a), int(b)], "flight_s": round((b - a) / fps, 3), "how": how,
-                                "height_m": round(G * ((b - a) / fps) ** 2 / 8, 3)},
-                   "image": {"ok": bool(m["ok"]), "why": m.get("why")}}
-            if "T_img" in m:
-                rec["image"].update(takeoff_frame=round(float(m["t_takeoff"]), 2), landing_frame=round(float(m["t_landing"]), 2),
-                                    flight_s=round(float(m["T_img"]), 3), apex_height_m=round(float(m["h_img"]), 3),
-                                    height_from_flight_m=round(float(m["h_from_T"]), 3),
-                                    height_and_flight_agree=bool(abs(m["h_img"] - m["h_from_T"]) < 0.15))
-            out.append(rec)
-    return out
-
-
 def part_summary(p):
-    """One jump part -> (take-off, landing (exclusive frame), source)."""
+    """One jump part -> (take-off, landing frame, source) of the flight the image variant of 6_world uses,
+    or None when stage 6 has no flight for the part (record "found": false)."""
+    if "rotation" not in p:
+        return None
     im, ro = p["image"], p["rotation"]
     if im.get("ok"):
         return float(im["takeoff_frame"]), float(im["landing_frame"]), "image"
@@ -192,13 +159,6 @@ def do_video(args):
     s6_by = defaultdict(list)
     for p in s6:
         s6_by[(p["element"], p["annotated_time"])].append(p)
-    # jumps stage 6 skipped: category jump by name, annotation class not "jump"
-    extra_ann = {k: e for k, e in elems.items()
-                 if category_of(e["element"]) == "jump" and e.get("coarse_class") != "jump" and parse_time(e["time"])}
-    extra = measure_extra(vid, extra_ann, R) if extra_ann else []
-    extra_by = defaultdict(list)
-    for p in extra:
-        extra_by[p["element_key"]].append(p)
 
     rows = []
     for no, (key, e) in enumerate(elems.items(), 1):
@@ -245,20 +205,29 @@ def do_video(args):
 
         parts = []
         if cat == "jump" and not drop:
-            if acl == "jump":
-                parts = s6_by.get((e["element"], e["time"]), [])
-                r["measured_in"] = "6_world/jumps.json"
-            else:
-                parts = extra_by.get(key, [])
-                r["measured_in"] = "actions/extra_jump_measurements.json"
-                flags.append("no_s6_jump_fix")
-            r["n_parts_measured"] = len(parts)
-            r["parts_json"] = json.dumps([{"takeoff": round(t, 2), "landing": round(l, 2), "source": s,
-                                           "image_why": p["image"].get("why"),
-                                           "apex_height_img_m": p["image"].get("apex_height_m"),
-                                           "height_rot_m": p["rotation"]["height_m"],
-                                           "heights_agree": p["image"].get("height_and_flight_agree")}
-                                          for p in parts for t, l, s in [part_summary(p)]])
+            allp = s6_by.get((e["element"], e["time"]), [])
+            r["measured_in"] = "6_world/jumps.json"
+            pj = []
+            for p in allp:
+                ps_ = part_summary(p)
+                if ps_ is None:
+                    pj.append({"found": False, "why": p.get("why")})
+                else:
+                    t, l, s = ps_
+                    pj.append({"takeoff": round(t, 2), "landing": round(l, 2), "source": s,
+                               "image_why": p["image"].get("why"), "apex_height_img_m": p["image"].get("apex_height_m"),
+                               "height_rot_m": p["rotation"]["height_m"],
+                               "heights_agree": p["image"].get("height_and_flight_agree")})
+            r["parts_json"] = json.dumps(pj)
+            first_ok = bool(allp) and part_summary(allp[0]) is not None
+            parts = [p for p in allp if part_summary(p) is not None] if first_ok else []
+            r["n_parts_measured"] = sum(part_summary(p) is not None for p in allp)
+            if allp and not first_ok:
+                flags.append("first_part_not_measured")
+            if any("repair" in p for p in allp):
+                flags.append("combo_remeasured_from_image")      # parts collided; flights re-found in the image
+            if any(p.get("found") is False and "separate flights found" in (p.get("why") or "") for p in allp):
+                flags.append("combo_not_measured")               # parts collided; image flight count != parts
             if parts:
                 ps = [part_summary(p) for p in parts]
                 t0, l0, s0_ = ps[0]
@@ -274,9 +243,9 @@ def do_video(args):
                          takeoff_source=s0_)
                 if s0_ != "image":
                     flags.append("takeoff_not_image")
-                if len(parts) < len(jump_parts(name)):
-                    flags.append("fewer_parts_measured")
-            else:
+            if allp and r["n_parts_measured"] < len(jump_parts(name)):
+                flags.append("fewer_parts_measured")
+            if not parts:
                 r["takeoff_source"] = "none"
                 flags.append("no_takeoff")
 
@@ -319,7 +288,7 @@ def do_video(args):
         r["drop_reason"] = drop
         r["usable"] = not drop
         rows.append(r)
-    return vid, rows, extra
+    return vid, rows
 
 
 def event_split(rows, seed=0, frac=(0.8, 0.1, 0.1)):
@@ -354,12 +323,10 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     ids = a.ids.split(",") if a.ids else sorted([p.stem for p in (R / "annotation").glob("*.json")], key=int)
     t0 = time.time()
-    rows, extra = [], {}
+    rows = []
     with Pool(a.workers) as pool:
-        for k, (vid, rr, ex) in enumerate(pool.imap(do_video, [(v, str(R)) for v in ids], chunksize=2)):
+        for k, (vid, rr) in enumerate(pool.imap(do_video, [(v, str(R)) for v in ids], chunksize=2)):
             rows += rr
-            if ex:
-                extra[vid] = ex
             if k % 50 == 0:
                 print(f"{k + 1}/{len(ids)} videos, {time.time() - t0:.0f} s", flush=True)
 
@@ -395,9 +362,6 @@ def main():
     write("spins.csv", spins)
     write("mix.csv", jumps + spins)
     write("all_elements.csv", rows)
-    with open(out / "extra_jump_measurements.json", "w") as fh:
-        json.dump({"note": "jumps stage 6 did not measure (annotation class empty or not jump); same code as stage 6",
-                   "code": f"SkeletonHub {git_rev()} scripts/finefs_v2_actions.py", "videos": extra}, fh, indent=1)
 
     summ = {"code": f"SkeletonHub {git_rev()} scripts/finefs_v2_actions.py", "videos": len(ids),
             "elements": len(rows), "by_category": Counter(r["category"] for r in rows),

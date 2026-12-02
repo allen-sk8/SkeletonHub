@@ -62,20 +62,16 @@ def main():
         full_ann = json.loads((D / "annotation" / f"{a.id}.json").read_text())["executed_element"]
         flights = find_flights(g, full_ann, fps)
         meas = []
-        if a.height == "image":
-            from finefs_jump_image import measure_jump
+        if a.height == "image":                               # same part rules as stage 6 (finefs_jump_image.measure_parts)
+            from finefs_jump_image import measure_parts
             kp_all = np.load(D / "2_pose2d" / a.id / "vitpose_h.npz")["kp2d"]
-            new = []
-            for fl in flights:
-                if fl[1] > f0 - 50 and fl[0] < f1 + 50:          # only jumps near this clip are measured
-                    m = measure_jump(g, bj, kp_all, (fl[0] + fl[1]) // 2, fps, D / "video" / f"{a.id}.mp4")
-                    if m.get("lift") is not None:
-                        meas.append(m)
-                    if m["ok"]:
-                        new.append((int(round(m["t_takeoff"])), int(round(m["t_landing"])) + 1, fl[2], "image", fl[4], m["h_img"]))
-                        continue
-                new.append(fl)
-            flights = new
+            parts = []
+            find_flights(g, full_ann, fps, parts=parts)
+            near = {p["key"] for p in parts if p["window"] and p["window"][1] > f0 - 50 and p["window"][0] < f1 + 50}
+            _, fl_near, _, raw = measure_parts(g, bj, kp_all, full_ann, fps, D / "video" / f"{a.id}.mp4", keys=near)
+            meas = [m for m in raw if m.get("lift") is not None]
+            near_names = {full_ann[k]["element"] for k in near}       # only jumps near this clip are measured
+            flights = [fl for fl in flights if fl[4] not in near_names] + fl_near
         dy = fix_vertical(g, flights, fps)[f0:f1]
         J0 = J.copy()
         J[:, :, 1] += dy[:, None]
