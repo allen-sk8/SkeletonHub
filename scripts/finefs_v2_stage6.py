@@ -186,10 +186,16 @@ def main():
     (R / "6_world").mkdir(exist_ok=True)
     (R / "6_world" / "info.txt").write_text(INFO)
     if not a.watch:
-        for v in a.ids.split(","):
-            m = process(v, R)
-            print(f"[stage6] {v}: {m['n_jump_parts']} jump parts, image ok {m['n_image_ok']}, rotation measured "
-                  f"{m['n_rotation_measured']}, {m['seconds']['total']} s", flush=True)
+        ids = Path(a.ids_file).read_text().split() if a.ids_file else a.ids.split(",")
+        jobs = [(v, str(R), a.backup, a.note) for v in ids]
+        if a.workers > 1:
+            from multiprocessing import Pool
+            with Pool(a.workers) as pool:
+                for k, line in enumerate(pool.imap_unordered(_one, jobs), 1):
+                    print(f"[{k}/{len(jobs)}] {line}", flush=True)
+        else:
+            for k, j in enumerate(jobs, 1):
+                print(f"[{k}/{len(jobs)}] {_one(j)}", flush=True)
         return
     W = Path(a.work)
     lock, failed = W / "_s6lock", W / "_failed6"
