@@ -44,7 +44,9 @@ This page is the short version for working on the code.
 - Contact sheets from 5_preview of 8 rows (2 single jumps, 1 re-measured jump, 1 typical-time jump, 1 overlapping
   combination, 1 clean combination, 2 spins): every range shows the element. Broadcast captions often lag one
   element and are not a reliable check.
-- Independent re-derivation of the lists from the raw annotation by a separate agent (results in the pm report).
+- Independent re-derivation of all 10359 rows from the raw data by a separate agent: category, frames, annotation
+  fields, take-off (stage 6 and re-measured), ranges, drops, both splits all match. segment_id = segment at the
+  anchor; when the anchor frame has no 3D (145 rows) it is the most common segment in the range.
 
 ## Pack file (not made)
 
